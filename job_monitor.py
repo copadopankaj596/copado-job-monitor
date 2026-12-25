@@ -11,10 +11,11 @@ import requests
 from bs4 import BeautifulSoup
 from jobspy import scrape_jobs
 
-# Tighter search phrases (avoid bare "Copado", which pulls sales/renewals jobs at Copado)
+# --- Stage 1 & 2: LinkedIn Job Listings ---
 SEARCH_TERMS = [
     "Copado DevOps",
-    "Salesforce DevOps Copado",
+    "Salesforce DevOps",
+    "Salesforce Release Manager",
     "Copado Release",
 ]
 
@@ -30,11 +31,19 @@ LOCATIONS = [
 
 HOURS_OLD = 48
 RESULTS_PER_REGION = 20
-SEARCH_DELAY_SECONDS = 8
+SEARCH_DELAY_SECONDS = 6
 DETAIL_DELAY_SECONDS = 4
 MAX_DETAIL_CHECKS_PER_RUN = 25
-MAX_SEEN_HISTORY = 3000
 STRICT_VERIFY = True  # Drops postings if description cannot be verified (retries next run)
+
+# --- Stage 3: Public LinkedIn Feed Posts (via Serper.dev) ---
+# Runs only when SERPER_API_KEY secret is set; skips cleanly otherwise.
+POST_QUERIES = [
+    '(site:linkedin.com/posts OR site:linkedin.com/feed/update) "copado" ("devops" OR "release manager" OR "release engineer" OR "ci/cd") ("hiring" OR "requirement" OR "opening" OR "looking for") "remote"',
+    '(site:linkedin.com/posts OR site:linkedin.com/feed/update) "copado" "salesforce" ("devops" OR "release") ("contract" OR "freelance" OR "b2b" OR "c2c") "remote"',
+]
+
+MAX_SEEN_HISTORY = 3000
 STATE_FILE = Path("seen_jobs.json")
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
@@ -49,7 +58,7 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-# Stage 1: Obvious non-DevOps roles dropped before any extra HTTP call
+# Job-listing filters
 TITLE_EXCLUDE_RE = re.compile(
     r"\b("
     r"sales|renewals?|account executive|account manager|business development|bdr|sdr|"
@@ -63,7 +72,6 @@ TITLE_EXCLUDE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Strong DevOps / Release engineering title indicators
 DEVOPS_TITLE_RE = re.compile(
     r"\b("
     r"devops|devsecops|release|deployment|ci/?cd|build|"
@@ -72,7 +80,6 @@ DEVOPS_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Technical Salesforce/DevOps titles allowed into Stage 2 description check
 CANDIDATE_TITLE_RE = re.compile(
     r"\b("
     r"copado|salesforce|sfdc|devops|devsecops|release|deployment|"
@@ -81,7 +88,6 @@ CANDIDATE_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Stage 2: Description-level verification patterns
 COPADO_RE = re.compile(r"\bcopado\b", re.IGNORECASE)
 
 DEVOPS_DESC_RE = re.compile(
@@ -123,6 +129,54 @@ HYBRID_OR_ONSITE_RE = re.compile(r"\b(hybrid|on[- ]?site|onsite|in[- ]office)\b"
 GENERAL_REMOTE_RE = re.compile(r"\bremote\b", re.IGNORECASE)
 CONTRACT_RE = re.compile(r"\b(contract|contractor|freelance|b2b|c2c|corp[- ]to[- ]corp)\b", re.IGNORECASE)
 
+# LinkedIn feed-post filters
+HIRING_POST_RE = re.compile(
+    r"\b("
+    r"we(?:'re| are) hiring|is hiring|hiring for|now hiring|"
+    r"urgent (?:requirement|opening|need)|immediate (?:requirement|opening|joiner)|"
+    r"open (?:role|position)|job opening|new opening|requirement for|"
+    r"looking for (?:a |an )?(?:senior |lead |experienced )?(?:copado|salesforce|devops|release)|"
+    r"share (?:your )?(?:cv|resume|profile)|send (?:your )?(?:cv|resume|profile)|"
+    r"dm (?:me )?(?:your )?(?:cv|resume|profile)?|apply (?:now|here)|"
+    r"interested candidates?|referral"
+    r")\b",
+    re.IGNORECASE,
+)
+
+SEEKER_OR_PROMO_RE = re.compile(
+    r"("
+    r"#opentowork|\bopen to work\b|\bopen for opportunities\b|"
+    r"\bi am looking for\b|\bi'?m looking for (?:a |my next )?(?:new )?(?:role|job|opportunity|position)\b|"
+    r"\bactively looking\b|\bseeking (?:a |new )?(?:role|job|opportunity)\b|"
+    r"\bpassed (?:my|the) copado\b|\bexcited to share (?:that )?i(?:'ve| have)? (?:earned|passed|completed|obtained)\b|"
+    r"\bjust (?:earned|passed|completed)\b|\bwebinar\b|\bbootcamp\b|"
+    r"\bfree course\b|\btraining batch\b|\bregister now\b"
+    r")",
+    re.IGNORECASE,
+)
+
+POST_DEVOPS_RE = re.compile(
+    r"\b("
+    r"devops|devsecops|ci/?cd|release manager|release engineer|release management|"
+    r"deployment|build and release|pipeline"
+    r")\b",
+    re.IGNORECASE,
+)
+
+POST_REMOTE_RE = re.compile(
+    r"\b(remote|wfh|work from home|work from anywhere|telecommut\w*)\b",
+    re.IGNORECASE,
+)
+
+POST_REMOTE_NEG_RE = re.compile(
+    r"\b("
+    r"not (?:a )?remote|no remote|non[- ]remote|on[- ]?site only|in[- ]office only|"
+    r"strictly on[- ]?site|100%\s*on[- ]?site|no wfh|no work from home|"
+    r"hybrid only|only hybrid"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 def clean_text(value: object, fallback: str = "N/A") -> str:
     if value is None or pd.isna(value):
@@ -146,10 +200,19 @@ def extract_job_key(url: str, title: str, company: str) -> str:
     return f"{title.lower()}|{company.lower()}"
 
 
+def extract_post_key(url: str) -> str:
+    m_act = re.search(r"activity[-:](\d+)", url)
+    if m_act:
+        return f"li_post_{m_act.group(1)}"
+    m_ugc = re.search(r"ugcPost[-:](\d+)", url)
+    if m_ugc:
+        return f"li_ugc_{m_ugc.group(1)}"
+    return f"li_post_{url.split('?')[0].rstrip('/')}"
+
+
 def is_candidate_title(title: str, company: str) -> bool:
     if TITLE_EXCLUDE_RE.search(title):
         return False
-    # Jobs posted BY Copado the company must clearly be DevOps/Release roles
     if "copado" in company.lower():
         return bool(DEVOPS_TITLE_RE.search(title))
     return bool(CANDIDATE_TITLE_RE.search(title))
@@ -197,14 +260,11 @@ def matches_copado_devops(title: str, company: str, location: str, description: 
     is_copado_company = "copado" in company.lower()
 
     if is_copado_company:
-        # Employer is Copado itself: require an explicit DevOps/Release title
         if not DEVOPS_TITLE_RE.search(title):
             return False, "not_devops"
     else:
-        # Employer is another company: require Copado explicitly in posting
         if not (COPADO_RE.search(description) or COPADO_RE.search(title)):
             return False, "no_copado_requirement"
-        # Require DevOps/Release signal in title or description
         if not (DEVOPS_TITLE_RE.search(title) or DEVOPS_DESC_RE.search(description)):
             return False, "not_devops"
 
@@ -212,6 +272,91 @@ def matches_copado_devops(title: str, company: str, location: str, description: 
         return False, "not_remote"
 
     return True, "matched"
+
+
+def is_matching_linkedin_post(title: str, snippet: str, url: str) -> tuple[bool, str]:
+    if not ("linkedin.com/posts/" in url or "linkedin.com/feed/update/" in url):
+        return False, "not_post_url"
+    text = f"{title}\n{snippet}"
+    if SEEKER_OR_PROMO_RE.search(text):
+        return False, "seeker_or_promo"
+    if not COPADO_RE.search(text):
+        return False, "no_copado"
+    if not POST_DEVOPS_RE.search(text):
+        return False, "not_devops"
+    if not HIRING_POST_RE.search(text):
+        return False, "not_hiring_post"
+    if POST_REMOTE_NEG_RE.search(text) or not POST_REMOTE_RE.search(text):
+        return False, "not_remote"
+    return True, "matched"
+
+
+def fetch_linkedin_hiring_posts(seen: dict[str, str], today_str: str) -> tuple[list[dict[str, str]], list[str]]:
+    serper_key = os.environ.get("SERPER_API_KEY", "").strip()
+    if not serper_key:
+        print("Stage 3 | SERPER_API_KEY not set — skipping LinkedIn feed post scan.")
+        return [], []
+
+    matched_posts: list[dict[str, str]] = []
+    batch_keys: set[str] = set()
+    errors: list[str] = []
+
+    for query in POST_QUERIES:
+        try:
+            resp = requests.post(
+                "https://google.serper.dev/search",
+                headers={
+                    "X-API-KEY": serper_key,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "q": query,
+                    "hl": "en",
+                    "num": 10,       # 1 credit per standard search (up to 10 results)
+                    "tbs": "qdr:w",  # Past 7 days covers indexing lag; seen_jobs.json deduplicates
+                },
+                timeout=20,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            msg = f"serper_post_search: {exc}"
+            print(f"  ERROR: {msg}")
+            errors.append(msg)
+            continue
+
+        for item in data.get("organic", []):
+            url = (item.get("link") or "").strip()
+            title = (item.get("title") or "LinkedIn Hiring Post").strip()
+            snippet = (item.get("snippet") or "").strip()
+            posted = (item.get("date") or "Past 7 days").strip()
+            if not url:
+                continue
+
+            post_key = extract_post_key(url)
+            if post_key in seen or post_key in batch_keys:
+                continue
+            batch_keys.add(post_key)
+
+            ok, reason = is_matching_linkedin_post(title, snippet, url)
+            seen[post_key] = today_str
+            if not ok:
+                print(f"  POST FILTERED ({reason}): {title[:60]}")
+                continue
+
+            tag = "Mentions Contract / Freelance / B2B" if CONTRACT_RE.search(f"{title} {snippet}") else ""
+            matched_posts.append(
+                {
+                    "title": title,
+                    "snippet": snippet[:220] + ("..." if len(snippet) > 220 else ""),
+                    "date_posted": posted,
+                    "job_url": url,
+                    "tag": tag,
+                }
+            )
+            print(f"  POST MATCH: {title[:70]}")
+
+    return matched_posts, errors
 
 
 def load_seen() -> dict[str, str]:
@@ -259,22 +404,32 @@ def format_job_block(job: dict[str, str]) -> str:
     )
 
 
-def send_job_alerts(jobs: list[dict[str, str]]) -> None:
-    if not jobs:
-        print("No new verified remote Copado DevOps jobs found.")
-        return
+def format_post_block(post: dict[str, str]) -> str:
+    title = html.escape(post["title"])
+    snippet = html.escape(post["snippet"])
+    posted = html.escape(post["date_posted"])
+    post_url = html.escape(post["job_url"], quote=True)
+    tag_line = f"\n  🏷 {html.escape(post['tag'])}" if post.get("tag") else ""
+    return (
+        f'• <b><a href="{post_url}">{title}</a></b>\n'
+        f"  💬 {snippet}\n"
+        f"  📣 Source: LinkedIn Post | 🗓 {posted}{tag_line}"
+    )
 
-    header = f"<b>🚀 {len(jobs)} Verified Remote Copado DevOps Job(s)</b>\n\n"
+
+def send_chunked_alerts(header: str, blocks: list[str], empty_msg: str) -> None:
+    if not blocks:
+        print(empty_msg)
+        return
     chunk = header
-    for job in jobs:
-        block = format_job_block(job) + "\n\n"
-        if len(chunk) + len(block) > 3800:
+    for block in blocks:
+        entry = block + "\n\n"
+        if len(chunk) + len(entry) > 3800:
             send_telegram_message(chunk.strip())
             time.sleep(1)
-            chunk = block
+            chunk = entry
         else:
-            chunk += block
-
+            chunk += entry
     if chunk.strip():
         send_telegram_message(chunk.strip())
 
@@ -286,7 +441,7 @@ def main() -> None:
     batch_keys: set[str] = set()
     errors_found: list[str] = []
 
-    # STAGE 1: Collect unique new candidates passing title filter
+    # STAGE 1: LinkedIn Job Search
     for term in SEARCH_TERMS:
         for location in LOCATIONS:
             print(f"Stage 1 | term='{term}' | location='{location}' ...")
@@ -352,10 +507,10 @@ def main() -> None:
             print(f"  Fetched {len(df)} row(s), kept {kept} candidate(s) for verification.")
             time.sleep(SEARCH_DELAY_SECONDS)
 
+    # STAGE 2: Verify Job Descriptions
     to_verify = candidates[:MAX_DETAIL_CHECKS_PER_RUN]
     print(f"\nStage 2 | Verifying descriptions for {len(to_verify)} of {len(candidates)} candidate(s)...")
 
-    # STAGE 2: Fetch full description ONLY for surviving new candidates
     verified_jobs: list[dict[str, str]] = []
     skipped_counts: dict[str, int] = {}
 
@@ -393,10 +548,29 @@ def main() -> None:
 
         time.sleep(DETAIL_DELAY_SECONDS)
 
-    send_job_alerts(verified_jobs)
+    send_chunked_alerts(
+        f"<b>🚀 {len(verified_jobs)} Verified Remote Copado DevOps Job(s)</b>\n\n",
+        [format_job_block(j) for j in verified_jobs],
+        "No new verified remote Copado DevOps jobs found.",
+    )
+
+    # STAGE 3: Scan Public LinkedIn Feed Posts via Serper.dev
+    print("\nStage 3 | Scanning public LinkedIn hiring posts...")
+    matched_posts, post_errors = fetch_linkedin_hiring_posts(seen, today_str)
+    errors_found.extend(post_errors)
+
+    send_chunked_alerts(
+        f"<b>📣 {len(matched_posts)} New Copado DevOps Hiring Post(s) on LinkedIn</b>\n\n",
+        [format_post_block(p) for p in matched_posts],
+        "No new verified LinkedIn hiring posts found.",
+    )
+
     save_seen(seen)
 
-    print(f"\nSummary | Verified sent: {len(verified_jobs)} | Filtered: {skipped_counts}")
+    print(
+        f"\nSummary | Jobs sent: {len(verified_jobs)} | Posts sent: {len(matched_posts)} "
+        f"| Job filters: {skipped_counts}"
+    )
     if errors_found:
         print(f"Warnings/errors ({len(errors_found)}):")
         for err in errors_found:
